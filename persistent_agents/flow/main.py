@@ -1,14 +1,16 @@
-"""入口：运行"持久 Worker 版" supervisor 流水线（1 并行 + 2 串行）。
+"""入口：动态编排 supervisor 流水线（JSON 任务清单驱动）。
 
 用法::
 
-    python -m flow.main            # mock 模式（无需 API Key，演示完整流程）
-    python -m flow.main --real     # 真实 LLM 模式（需设置 OPENAI_API_KEY）
+    python -m flow.main --tasks tasks_dual.json      # 双 agent：并行调研 → 串行草稿 → 串行润色
+    python -m flow.main --tasks tasks_single.json    # 单 agent：全程只唤醒 researcher
+    python -m flow.main --tasks <任意清单.json> --real   # 真实 LLM 自主编排（需 OPENAI_API_KEY）
 
-运行日志中的"会话历史 N 条"是核心观察点：
-子 agent 第二次被唤醒时，历史条数比第一次多 —— 证明每个 worker 是
-独立的持久实体，其会话状态跨步骤持续，而 system prompt / 工具 / 技能
-始终只有固定 1 条（编译期注入，从不重复追加）。
+核心观察点：
+- supervisor 打印的执行计划：第几批、并行/串行、每个任务派给哪个 agent
+  —— 全部由任务清单内容（描述 + 依赖）推导/自主决定；
+- 若清单中只有一个 agent 用得上的任务，另一个 worker 全程不被唤醒；
+- worker 会话历史条数：同一 worker 跨批接棒时持续累积。
 """
 from __future__ import annotations
 
@@ -16,42 +18,42 @@ import argparse
 import time
 
 from .graph import build_graph
+from .tasklist import load_tasklist
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="持久 Worker 版 supervisor 流水线")
-    parser.add_argument("--real", action="store_true", help="使用真实 LLM（需 OPENAI_API_KEY）")
+    parser = argparse.ArgumentParser(description="JSON 任务清单驱动的 supervisor 流水线")
+    parser.add_argument("--tasks", default="tasks_dual.json", help="上游任务清单 JSON 文件路径")
+    parser.add_argument("--real", action="store_true", help="使用真实 LLM 自主编排（需 OPENAI_API_KEY）")
     args = parser.parse_args()
 
+    tasklist = load_tasklist(args.tasks)
     graph = build_graph(real=args.real)
 
-    # 父图线程 id：worker 线程在此基础上派生（{tid}:agent_a / {tid}:agent_b）
-    config = {"configurable": {"thread_id": "persistent-demo"}}
+    config = {"configurable": {"thread_id": f"dynamic-{args.tasks.replace('/', '-')}"}}
 
     print("=" * 70)
-    print("持久 Worker 流水线：两个子 agent 各有独立会话，状态持续到任务结束")
+    print(f"动态编排流水线：输入清单「{tasklist.title}」（{len(tasklist.tasks)} 个任务）")
     print("=" * 70)
     t0 = time.time()
     result = graph.invoke(
-        {"decision": "", "step_done": [], "task_a": "", "task_b": ""}, config=config
+        {"tasklist": tasklist.model_dump(), "batch_index": -1}, config=config
     )
     elapsed = time.time() - t0
 
     print("\n" + "=" * 70)
-    print(f"流水线完成，总耗时 {elapsed:.2f}s（含 mock 的模拟耗时）")
+    print(f"流水线完成，总耗时 {elapsed:.2f}s")
     print("=" * 70)
     print("\n--- 最终交付 ---")
     print(result["final_report"])
 
-    print("\n" + "=" * 70)
-    print("父图状态摘要（共享工作台）")
-    print("=" * 70)
-    s = graph.get_state(config).values
-    print(f"已完成步骤     : {s['step_done']}")
-    print(f"Agent A 笔记数 : {len(s['notes_a'])} 条")
-    print(f"Agent B 笔记数 : {len(s['notes_b'])} 条")
-    print(f"草稿长度       : {len(s['draft'])} 字符")
-    print(f"终稿长度       : {len(s['final_report'])} 字符")
+    print("\n--- 产物表（共享工作台）---")
+    for tid, text in result["results"].items():
+        print(f"  {tid}: {text[:60]}…")
+
+    # 统计实际唤醒的 agent（"派发个数由内容决定"的直接证据）
+    used_agents = sorted({t["agent"] for b in result["plan"] for t in b["tasks"]})
+    print(f"\n本任务实际派发的子 agent: {used_agents}")
 
 
 if __name__ == "__main__":

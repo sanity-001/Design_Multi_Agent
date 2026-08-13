@@ -1,23 +1,39 @@
-"""父图（编排层）状态：只放"共享工作台"与编排轨迹。
+"""父图（编排层）状态：上游任务清单 + 执行计划 + 共享工作台。
 
-与 v1 的关键区别：子 agent 的对话历史**不在**父图状态里 —— 每个 worker
-在自己的检查点线程中维护独立会话（见 workers.py）。父状态只承载：
-- supervisor 的编排轨迹（decision / step_done / 派发的任务）
-- 子 agent 交付的共享产物（笔记 / 草稿 / 终稿），供串行接棒使用
+与 v2 的关系：
+- worker 会话仍留在子图自己的检查点线程里（见 workers.py），不进父状态；
+- 共享工作台升级为**按任务 id 索引的产物表 results**：{task_id: 产物文本}，
+  串行接棒时由包装节点按任务的 dependencies 字段自动注入对应产物
+  —— 接棒完全数据驱动，不再硬编码 notes_a/draft 这类键名；
+- 编排轨迹升级为 plan（批次列表）+ batch_index（当前批次游标）。
 """
 import operator
 from typing import Annotated, TypedDict
 
+from langchain_core.messages import AnyMessage
+
+
+def merge_results(a: dict, b: dict) -> dict:
+    """results 的合并 reducer：按任务 id 覆盖式合并（后写覆盖先写）。"""
+    return {**a, **b}
+
 
 class FlowState(TypedDict):
-    # ---- supervisor 编排轨迹 ----
-    decision: str  # 最新决策：research_parallel / write_draft / polish / finish
-    step_done: Annotated[list[str], operator.add]  # 已完成步骤标记
-    task_a: str  # 派发给 A 的任务
-    task_b: str  # 派发给 B 的任务
+    # ---- 上游输入 ----
+    tasklist: dict  # JSON 任务清单（解析后）：{title, tasks:[{id, description, dependencies}]}
 
-    # ---- 共享工作台（子 agent 的交付物，串行接棒时读取） ----
-    notes_a: Annotated[list[str], operator.add]  # A 调研笔记
-    notes_b: Annotated[list[str], operator.add]  # B 调研笔记
-    draft: str  # B 撰写的草稿
-    final_report: str  # A 润色的终稿
+    # ---- 执行计划与游标（supervisor 生成） ----
+    plan: list[dict]  # [{mode: parallel|serial, tasks:[{id, description, dependencies, agent}]}]
+    batch_index: int  # 当前批次下标，-1 = 尚未派发
+    current_batch: dict  # 本批派发的批次（plan[batch_index]）
+    decision: str  # 编排信号：finish 表示全部完成
+
+    # ---- 共享工作台 ----
+    results: Annotated[dict, merge_results]  # 任务产物表 {task_id: 文本}
+    done_tasks: Annotated[list[str], operator.add]  # 已完成任务 id
+
+    # ---- 编排日志 ----
+    messages: Annotated[list[AnyMessage], operator.add]
+
+    # ---- 最终交付 ----
+    final_report: str

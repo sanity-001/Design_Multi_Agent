@@ -1,0 +1,9 @@
+{
+  "title": "多智能体技术调研报告",
+  "tasks": [
+    {"id": "t1", "description": "调研 LangGraph 的状态管理与检查点机制", "dependencies": []},
+    {"id": "t2", "description": "调研 LangChain 的工具调用与结构化输出并整理为素材", "dependencies": []},
+    {"id": "t3", "description": "基于双方调研笔记撰写报告草稿", "dependencies": ["t1", "t2"]},
+    {"id": "t4", "description": "对初稿补充技术细节并润色成终稿", "dependencies": ["t3"]}
+  ]
+}

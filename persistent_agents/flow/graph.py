@@ -1,28 +1,38 @@
-"""父图：supervisor 编排 + 唤醒持久 worker。
+"""父图：动态编排 supervisor + 持久 worker。
+
+v3 的核心变化（plan-then-execute）：
+- **输入**：上游 JSON 任务清单（tasklist），不再是固定 3 步流水线；
+- **自主编排**：supervisor 首次唤醒时解析任务清单，生成执行计划
+  （real 模式由 LLM 自主决定每个任务派给哪个 agent、哪些任务并行/
+  哪些串行；mock 模式用关键词规则 + 依赖图推导），护栏（tasklist.py）
+  保证计划不违反依赖、不并行唤醒同一 worker；
+- **按批派发**：每批是一个 super-step —— 并行批同时唤醒多个 worker，
+  串行批只唤醒一个；worker 完成写回 results 工作台；
+- **数据驱动接棒**：任务的 dependencies 对应的产物自动注入任务消息。
 
 拓扑：:
 
-    START ──> supervisor ──┬── ["agent_a", "agent_b"]（并行唤醒）──┐
-                           │                                      ├──> supervisor ──> ...
-                           └── "agent_b" / "agent_a"（串行唤醒）──┘
-
-与 v1 的本质区别在包装节点（agent_a / agent_b）：
-它们**不是 agent 本身**，只是"唤醒器" —— 用子 agent 专属的线程命名空间
-（`{父线程}:agent_a`）调用持久 worker 子图，子图从自己的检查点恢复会话
-后继续运行；tools / skills 早已编译进子图，无需重新注入。
+    START ──> supervisor ──> [agent_researcher, agent_writer]（并行批）
+                                   │ / "agent_xxx"（串行批）
+                                   ▼
+                              supervisor（循环推进批次）
+                                   │ finish
+                                   ▼
+                                finalize ──> END
 """
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Literal
 
 import pydantic
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from .state import FlowState
+from .tasklist import Task, TaskList, build_plan, load_tasklist, validate_and_fix
 from .workers import (
     SKILL_PACK_A,
     SKILL_PACK_B,
@@ -35,79 +45,136 @@ from .workers import (
     summarize_notes,
 )
 
-# ---------------- 流水线固定计划（编排护栏） ----------------
-PLAN = ["research_parallel", "write_draft", "polish", "finish"]
+# =====================================================================
+# Worker 注册表：任务清单里能出现的 agent 都从这里取（决定"可派发的个数"）
+# =====================================================================
 
-TASK_RESEARCH_A = "调研 LangGraph 的状态管理与检查点机制"
-TASK_RESEARCH_B = "调研 LangChain 的工具调用与结构化输出"
+AGENT_META = {
+    "researcher": {
+        "title": "技术调研员",
+        "tools": [search_docs, fetch_wiki],
+        "skill_pack": SKILL_PACK_A,
+    },
+    "writer": {
+        "title": "文档撰写员",
+        "tools": [search_docs, summarize_notes],
+        "skill_pack": SKILL_PACK_B,
+    },
+}
+
+# mock 模式的分配规则：命中写作类关键词 → writer，否则 → researcher
+WRITER_KEYWORDS = ("撰写", "草稿", "整理", "文档", "成稿")
 
 
-def remaining_steps(done: set[str]) -> list[str]:
-    """返回计划中尚未满足的步骤。research_parallel 由两个子标记共同满足。"""
-    todo: list[str] = []
-    if not {"research_a", "research_b"} <= done:
-        todo.append("research_parallel")
-    if "write_draft" not in done:
-        todo.append("write_draft")
-    if "polish" not in done:
-        todo.append("polish")
-    if not todo:
-        todo.append("finish")
-    return todo
+def _assign_by_rules(task: Task) -> str:
+    return "writer" if any(k in task.description for k in WRITER_KEYWORDS) else "researcher"
 
 
 # =====================================================================
-# Supervisor（主 agent / 总编排者）
+# Supervisor 决策器：解析清单 → 生成计划 → 逐批推进
 # =====================================================================
 
-class SupervisorDecision(pydantic.BaseModel):
-    """supervisor 的结构化输出：只允许从固定计划中选择下一步。"""
+class AgentAssignment(pydantic.BaseModel):
+    task_id: str
+    agent: str = pydantic.Field(description="researcher 或 writer")
 
-    next: str = pydantic.Field(description="下一步，必须是计划中第一个未完成的步骤")
+
+class PlanBatch(pydantic.BaseModel):
+    mode: Literal["parallel", "serial"]
+    tasks: list[AgentAssignment]
 
 
-def _supervisor_prompt(done: list[str]) -> str:
-    todo = remaining_steps(set(done))
+class PlanOutput(pydantic.BaseModel):
+    batches: list[PlanBatch]
+
+
+def _llm_plan_prompt(tasklist: TaskList) -> str:
+    agent_desc = "\n".join(
+        f"  - {name}: {meta['title']}" for name, meta in AGENT_META.items()
+    )
+    task_lines = "\n".join(
+        f"  - {t.id}「{t.description}」依赖: {t.dependencies or '无'}"
+        for t in tasklist.tasks
+    )
     return (
-        "你是多智能体报告流水线的总编排者（supervisor）。流水线固定为三步：\n"
-        "  1. research_parallel —— 并行派发 agent_a、agent_b 各自调研；\n"
-        "  2. write_draft      —— 派 agent_b 基于双方笔记撰写草稿（串行，须在步骤1之后）；\n"
-        "  3. polish           —— 派 agent_a 基于草稿与其笔记润色终稿（串行，须在步骤2之后）；\n"
-        "  4. finish           —— 全部完成后交付。\n"
-        f"已完成：{done or '无'}；\n"
-        f"请只输出下一步骤，从 {todo} 中选择。"
+        f"你是多智能体流水线的总编排者。任务清单：\n{task_lines}\n\n"
+        f"可用子 agent：\n{agent_desc}\n\n"
+        "请输出执行计划（批次列表）。规则：\n"
+        "1. 每个任务必须恰好分配一个 agent；\n"
+        "2. 同一批次内的任务两两不能有依赖关系（可并行）；\n"
+        "3. 同一批次内同一 agent 至多一个任务；\n"
+        "4. 有依赖的任务必须放在依赖任务之后的批次（串行）。\n"
+        "只有一件事时批次即串行。"
     )
 
 
 def make_supervisor(real: bool = False) -> Callable:
-    """real=True 时用 LLM 结构化输出决策；否则按计划顺序推进（等价于理想 LLM）。"""
-    structured = None
+    llm_planner = None
     if real:
-        structured = ChatOpenAI(model="gpt-4o-mini", temperature=0).with_structured_output(
-            SupervisorDecision
+        llm_planner = ChatOpenAI(model="gpt-4o-mini", temperature=0).with_structured_output(
+            PlanOutput
         )
 
     def supervisor(state: FlowState) -> dict:
-        done = list(state.get("step_done", []))
-        if structured is not None:
-            decision = structured.invoke(_supervisor_prompt(done)).next
-        else:
-            decision = remaining_steps(set(done))[0]
-        import time
+        tasklist = TaskList.model_validate(state["tasklist"])
 
-        time.sleep(0.3)
-        print(f"  └─ [Supervisor] 决策: {decision}  (已完成: {done})")
+        # ---- 首次唤醒：生成执行计划（LLM 自主 or 规则 + 拓扑护栏）并派发第一批 ----
+        plan = state.get("plan")
+        if plan is None:
+            if llm_planner is not None:
+                out = llm_planner.invoke(_llm_plan_prompt(tasklist))
+                llm_batches = [
+                    {
+                        "mode": b.mode,
+                        "tasks": [{"task_id": a.task_id, "agent": a.agent} for a in b.tasks],
+                    }
+                    for b in out.batches
+                ]
+                plan = validate_and_fix(llm_batches, tasklist, _assign_by_rules)
+            else:
+                plan = build_plan(tasklist, _assign_by_rules)
+
+            print(f"  └─ [Supervisor] 已解析任务清单「{tasklist.title}」（{len(tasklist.tasks)} 个任务）")
+            for i, b in enumerate(plan, 1):
+                who = ", ".join(f"{t['id']}→{t['agent']}" for t in b["tasks"])
+                print(f"     第{i}批 [{b['mode']}] {who}")
+            print("     计划由 LLM 自主编排 + 依赖图护栏校验" if llm_planner else "     计划由规则分配 + 依赖图拓扑推导")
+            batch0 = plan[0]
+            who = ", ".join(f"{t['id']}→{t['agent']}" for t in batch0["tasks"])
+            print(f"  └─ [Supervisor] 派发第1批 [{batch0['mode']}] {who}")
+            return {
+                "plan": plan,
+                "batch_index": 0,
+                "current_batch": batch0,
+                "messages": [AIMessage(content=f"派发第1批: {who}")],
+            }
+
+        # ---- 后续唤醒：本批完成后取下一批，全部完成则收尾 ----
+        done = set(state.get("done_tasks", []))
+        cur = state.get("current_batch") or {}
+        cur_ids = {t["id"] for t in cur.get("tasks", [])}
+        if cur_ids and not cur_ids.issubset(done):
+            return {}  # 本批尚未完成（join 语义下不应发生，防御）
+
+        next_idx = state["batch_index"] + 1
+        if next_idx >= len(plan):
+            print("  └─ [Supervisor] 全部任务完成，交付")
+            return {"decision": "finish", "messages": [AIMessage(content="全部任务完成，交付")]}
+
+        batch = plan[next_idx]
+        who = ", ".join(f"{t['id']}→{t['agent']}" for t in batch["tasks"])
+        print(f"  └─ [Supervisor] 派发第{next_idx + 1}批 [{batch['mode']}] {who}")
         return {
-            "decision": decision,
-            "task_a": TASK_RESEARCH_A,
-            "task_b": TASK_RESEARCH_B,
+            "batch_index": next_idx,
+            "current_batch": batch,
+            "messages": [AIMessage(content=f"派发第{next_idx + 1}批: {who}")],
         }
 
     return supervisor
 
 
 # =====================================================================
-# 唤醒包装节点：负责把任务喂给持久 worker，并回收其产物
+# 包装节点：唤醒持久 worker，按依赖注入前置产物，回收结果写回工作台
 # =====================================================================
 
 def _worker_config(parent_config: RunnableConfig, worker_key: str) -> dict:
@@ -115,82 +182,86 @@ def _worker_config(parent_config: RunnableConfig, worker_key: str) -> dict:
     return {"configurable": {"thread_id": f"{parent_tid}:{worker_key}"}}
 
 
-def _wake(worker: Callable, wc: dict, text: str, system_prompt: str | None = None) -> dict:
-    """唤醒 worker：首次调用带上 system prompt（固定一次），之后只追加新任务消息。"""
-    if system_prompt is not None:
-        worker.invoke(
-            {"messages": [SystemMessage(content=system_prompt), HumanMessage(content=text)]},
-            wc,
-        )
-    else:
-        worker.invoke({"messages": [HumanMessage(content=text)]}, wc)
-    return worker.get_state(wc).values
+def _build_task_message(task: dict, results: dict) -> str:
+    """构造任务消息：任务描述 + 自动注入依赖任务的前置产物（数据驱动接棒）。"""
+    deps_text = ""
+    for dep in task.get("dependencies", []):
+        if dep in results:
+            deps_text += f"\n[前置任务 {dep} 的产物]\n{results[dep]}"
+    return f"任务 {task['id']}：{task['description']}{deps_text}"
 
 
-def make_agent_a(worker: Callable, system_prompt: str) -> Callable:
+def make_agent_node(agent_name: str, worker: Callable, system_prompt: str) -> Callable:
     def node(state: FlowState, config: RunnableConfig) -> dict:
-        wc = _worker_config(config, "agent_a")
-        done = list(state.get("step_done", []))
-        if "research_a" in done:
-            # ---- 串行步骤2：再次唤醒同一个 A worker（其会话历史自动带回步骤0 的记忆）----
-            print("  └─ [Agent A] 唤醒（第 2 次：润色接棒）")
-            vals = _wake(
-                worker, wc,
-                f"请基于以下草稿润色成终稿（延续你此前的调研结论）：\n{state.get('draft', '')}",
-            )
-            final_report = vals["messages"][-1].content
-            print(f"  └─ [Agent A] 润色终稿完成（会话历史共 {len(vals['messages'])} 条）")
-            return {"final_report": final_report, "step_done": ["polish"]}
-        # ---- 并行步骤0：首次唤醒 A worker ----
-        print("  └─ [Agent A] 唤醒（第 1 次：并行调研）")
-        vals = _wake(worker, wc, state.get("task_a", ""), system_prompt)
-        note = vals["messages"][-1].content
-        print(f"  └─ [Agent A] 并行调研完成（会话历史共 {len(vals['messages'])} 条）")
-        return {"notes_a": [note], "step_done": ["research_a"]}
+        batch = state.get("current_batch") or {}
+        my_tasks = [t for t in batch.get("tasks", []) if t["agent"] == agent_name]
+        if not my_tasks:
+            return {}  # 本批未派发给该 agent（路由已保证，防御）
+        wc = _worker_config(config, agent_name)
+        results = state.get("results", {})
 
-    return node
+        # system prompt 只注入一次：会话历史中已有 SystemMessage 则不再注入
+        existing = worker.get_state(wc).values.get("messages", [])
+        has_system = any(isinstance(m, SystemMessage) for m in existing)
+        for t in my_tasks:
+            msg = _build_task_message(t, results)
+            if not has_system:
+                worker.invoke(
+                    {"messages": [SystemMessage(content=system_prompt), HumanMessage(content=msg)]},
+                    wc,
+                )
+                has_system = True
+            else:
+                worker.invoke({"messages": [HumanMessage(content=msg)]}, wc)
 
-
-def make_agent_b(worker: Callable, system_prompt: str) -> Callable:
-    def node(state: FlowState, config: RunnableConfig) -> dict:
-        wc = _worker_config(config, "agent_b")
-        done = list(state.get("step_done", []))
-        if "research_b" in done:
-            # ---- 串行步骤1：再次唤醒同一个 B worker，喂入 A 的笔记 ----
-            print("  └─ [Agent B] 唤醒（第 2 次：撰写草稿接棒）")
-            notes_a = "；".join(state.get("notes_a", []))
-            notes_b = "；".join(state.get("notes_b", []))
-            vals = _wake(
-                worker, wc,
-                f"请基于双方笔记撰写报告草稿。\nA 的笔记：{notes_a}\n你自己的笔记：{notes_b}",
-            )
-            draft = vals["messages"][-1].content
-            print(f"  └─ [Agent B] 草稿完成（会话历史共 {len(vals['messages'])} 条）")
-            return {"draft": draft, "step_done": ["write_draft"]}
-        # ---- 并行步骤0：首次唤醒 B worker ----
-        print("  └─ [Agent B] 唤醒（第 1 次：并行调研）")
-        vals = _wake(worker, wc, state.get("task_b", ""), system_prompt)
-        note = vals["messages"][-1].content
-        print(f"  └─ [Agent B] 并行调研完成（会话历史共 {len(vals['messages'])} 条）")
-        return {"notes_b": [note], "step_done": ["research_b"]}
+        vals = worker.get_state(wc).values
+        outputs, done = {}, []
+        for t in my_tasks:
+            outputs[t["id"]] = vals["messages"][-1].content  # 本批最终回答
+            done.append(t["id"])
+            print(f"  └─ [Agent {agent_name}] 完成任务 {t['id']}（会话历史 {len(vals['messages'])} 条）")
+        return {"results": outputs, "done_tasks": done}
 
     return node
 
 
 # =====================================================================
-# 路由：并行用节点列表扇出，串行用单节点名
+# finalize：汇总全部产物生成最终交付
+# =====================================================================
+
+def make_finalize() -> Callable:
+    def finalize(state: FlowState) -> dict:
+        tasklist = state["tasklist"]
+        results = state.get("results", {})
+        plan = state.get("plan", [])
+        lines = [f"# {tasklist['title']}", ""]
+        for batch in plan:
+            for t in batch["tasks"]:
+                lines.append(f"## {t['id']}（{t['description']}）")
+                lines.append(results.get(t["id"], "（无产物）"))
+                lines.append("")
+        return {"final_report": "\n".join(lines), "messages": [AIMessage(content="交付完成")]}
+
+    return finalize
+
+
+# =====================================================================
+# 路由：按当前批次决定唤醒哪些 worker（并行批 → 多个节点，串行批 → 单个）
 # =====================================================================
 
 def route_from_supervisor(state: FlowState):
-    decision = state.get("decision", "")
-    if decision == "research_parallel":
-        # 并行唤醒两个持久 worker（同一 super-step，各自线程互不干扰）
-        return ["agent_a", "agent_b"]
-    if decision == "write_draft":
-        return "agent_b"  # 串行：只唤醒 B
-    if decision == "polish":
-        return "agent_a"  # 串行：只唤醒 A
-    return END
+    if state.get("decision") == "finish":
+        return "finalize"
+    batch = state.get("current_batch") or {}
+    tasks = batch.get("tasks", [])
+    if not tasks:
+        return "finalize"
+    agents = sorted({t["agent"] for t in tasks})
+    if len(tasks) > 1:
+        # 并行批：同时唤醒多个 worker（各自线程互不干扰）
+        return [f"agent_{a}" for a in agents]
+    # 串行批：只唤醒一个 worker
+    return f"agent_{agents[0]}"
 
 
 # =====================================================================
@@ -200,37 +271,40 @@ def route_from_supervisor(state: FlowState):
 def build_graph(real: bool = False) -> Callable:
     """编译父图。real=False 时子 agent 用 Mock LLM（无需 API Key）。"""
 
-    # ---- 编译两个持久 worker（tools / skills 在此注入一次） ----
-    if real:
-        worker_a_llm = make_real_llm("gpt-4o-mini", [search_docs, fetch_wiki])
-        worker_b_llm = make_real_llm("gpt-4o-mini", [search_docs, summarize_notes])
-    else:
-        worker_a_llm = make_mock_llm(
-            "Agent A·技术调研员",
-            first_tool="search_docs",
-            first_tool_args={"query": "LangGraph 状态与检查点"},
-        )
-        worker_b_llm = make_mock_llm(
-            "Agent B·文档撰写员",
-            first_tool="search_docs",
-            first_tool_args={"query": "LangChain 工具调用"},
-        )
-
-    system_a = build_system_prompt("技术调研员", SKILL_PACK_A, [search_docs, fetch_wiki])
-    system_b = build_system_prompt("文档撰写员", SKILL_PACK_B, [search_docs, summarize_notes])
-
-    worker_a = build_worker(worker_a_llm, system_a, [search_docs, fetch_wiki])
-    worker_b = build_worker(worker_b_llm, system_b, [search_docs, summarize_notes])
+    # ---- 编译持久 worker（tools / skills 编译期注入一次） ----
+    workers: dict[str, Callable] = {}
+    systems: dict[str, str] = {}
+    for name, meta in AGENT_META.items():
+        if real:
+            llm = make_real_llm("gpt-4o-mini", meta["tools"])
+        else:
+            llm = make_mock_llm(
+                f"Agent {name}·{meta['title']}",
+                first_tool="search_docs",
+                first_tool_args={"query": f"{name} 相关任务"},
+            )
+        systems[name] = build_system_prompt(meta["title"], meta["skill_pack"], meta["tools"])
+        workers[name] = build_worker(llm, systems[name], meta["tools"])
 
     # ---- 父图 ----
     g = StateGraph(FlowState)
     g.add_node("supervisor", make_supervisor(real=real))
-    g.add_node("agent_a", make_agent_a(worker_a, system_a))
-    g.add_node("agent_b", make_agent_b(worker_b, system_b))
+    for name in AGENT_META:  # 注册表驱动：可派发几个 agent 就有几个节点
+        g.add_node(f"agent_{name}", make_agent_node(name, workers[name], systems[name]))
+    g.add_node("finalize", make_finalize())
 
     g.add_edge(START, "supervisor")
     g.add_conditional_edges("supervisor", route_from_supervisor)
-    g.add_edge("agent_a", "supervisor")
-    g.add_edge("agent_b", "supervisor")
+    for name in AGENT_META:
+        g.add_edge(f"agent_{name}", "supervisor")  # worker 完成后回到 supervisor
+    g.add_edge("finalize", END)
 
     return g.compile(checkpointer=MemorySaver())
+
+
+def demo_plan_for(path: str) -> None:
+    """命令行辅助：仅打印某任务清单的执行计划。"""
+    tl = load_tasklist(path)
+    for i, b in enumerate(build_plan(tl, _assign_by_rules), 1):
+        who = ", ".join(f"{t['id']}→{t['agent']}" for t in b["tasks"])
+        print(f"第{i}批 [{b['mode']}] {who}")

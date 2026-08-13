@@ -1,0 +1,7 @@
+{
+  "title": "双线并行调研",
+  "tasks": [
+    {"id": "p1", "description": "调研 RAG 检索增强生成的最新进展", "dependencies": []},
+    {"id": "p2", "description": "整理 Agentic AI 架构模式综述", "dependencies": []}
+  ]
+}

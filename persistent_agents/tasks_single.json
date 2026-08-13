@@ -1,0 +1,7 @@
+{
+  "title": "LangGraph 上手速览",
+  "tasks": [
+    {"id": "s1", "description": "调研 LangGraph 核心概念与上手路径", "dependencies": []},
+    {"id": "s2", "description": "基于调研结果补充最佳实践案例并总结要点", "dependencies": ["s1"]}
+  ]
+}
